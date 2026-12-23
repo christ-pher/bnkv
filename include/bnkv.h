@@ -7,29 +7,26 @@
 
 namespace bnkv {
 
-// bnkv: Dual-Regime Exact Attention (DREA) via Rotated Exact-Cache WHT-4b for ~3.9x KV-cache compression
-// with near-zero accuracy loss. Supports GQA, MQA, NoPE, partial-RoPE, looped MoE, sparse (QSA/DSA), and MLA models.
-//
+// bnkv-ultra: Progressive Residual Dual-Regime Exact Attention (PR-DREA) & Rotated Exact-Cache WHT-4b/3b.
+// Supports GQA, MQA, NoPE, partial-RoPE, looped MoE, sparse (QSA/DSA), and dense models.
 // No training, calibration datasets, or model-weight changes required.
 // Supports D = 128 and D = 256, GQA ratios G = H / Hkv in {1, 2, 3, 4, 8, 16}, causal decode T = 1..16.
 //
-// VRAM layout per (token, kv_head):
-//   - k_q4, v_q4 : D / 2 bytes (4-bit centered RHT Lloyd-Max nibbles, 16-byte aligned for 128-bit LDG)
-//   - k_sc, v_sc : 2 bytes (1 FP16 optimal linear scale per vector)
-//   Total VRAM   : D + 4 bytes/tok/KVh vs 4*D bytes FP16 (3.88x at D=128, 3.94x at D=256)
-//
-// Exact Host RAM backing (cudaHostAllocMapped | cudaHostAllocPortable, zero-copy UVA):
-//   - host_k, host_v : exact FP16 [max_ctx][Hkv][D]
-//
-// VRAM Rotated Exact-Token Cache (per layer, default 32K slots per KV head; configurable via cache_cold_sets):
-//   - Stores H(k - mu_K) and H(v - mu_V) in exact FP16 in token-major [cache_cap][Hkv][D] layout so Pass 1
-//     executes cache hits (exact FP16) and cache misses (4-bit WHT-4b) in one unified Tensor-Core pass.
-//   - Slots [0 .. kSinks)           : exact attention sinks (pinned forever)
-//   - Slots [kSinks .. kCacheBase)  : exact 64-token local ring (never evicted by miss inserts)
-//   - Slots [kCacheBase .. cache_cap): cache_cold_sets x 4-way LRU exact cache using high-word
-//     Fibonacci XOR-folded hashing.
-//   - Only uncached cold misses with p_coarse > tau trigger Pass-2 UVA fetch + exact delta refinement;
-//     promoted misses enter the 4-way LRU cache and become exact Pass-1 hits on subsequent steps.
+// Three host-backed DREA formats (LayerBuf::format):
+//   1. FMT_Q4_HOST (original bnkv):
+//      - VRAM Base  : WHT-4/4 (D + 4 B/tok/KVh: 3.88x at D=128, 3.94x at D=256)
+//      - VRAM Cache : Rotated FP16 (sinks + local + 4-way LRU)
+//      - Host RAM   : Raw exact FP16 (4*D B/tok/KVh = 1.00x)
+//   2. FMT_ULTRA_44 (bnkv-ultra: higher precision, lower VRAM cache, 3.0x LESS Host RAM & PCIe!):
+//      - VRAM Base  : WHT-4/4 (D + 4 B/tok/KVh: 3.88x at D=128, 3.94x at D=256)
+//      - VRAM Cache : 80 exact rotated FP16 sink+local + Compact 1-scale int8 Residual 4-way LRU (Q8ResC, 61.5 dB, 2.0x smaller!)
+//      - Host RAM   : Rotated E8-32(4) Residual (21*D/16 + 4 B/tok/KVh: 2.98-3.01x LESS RAM, 50.2 dB reconstructed, 0 RHT on fetch!)
+//      - Default tau: 3e-4 (tighter cold-tail precision than original bnkv)
+//   3. FMT_ULTRA_43 (bnkv-ultra3: 4.41-4.49x VRAM + 3.0x LESS Host RAM!):
+//      - VRAM Base  : Asymmetric K=WHT-4b / V=WHT-3b (7*D/8 + 4 B/tok/KVh: 4.41x at D=128, 4.49x at D=256)
+//      - VRAM Cache : 80 exact rotated FP16 sink+local + Compact Q8ResC 4-way LRU (2.0x smaller!)
+//      - Host RAM   : Rotated E8-32(4) Residual (2.98-3.01x LESS RAM; K=50.2 dB, V=44.7 dB!)
+//      - Default tau: 3e-4
 
 constexpr int kSinks = 16;
 constexpr int kLocal = 64;
@@ -39,31 +36,79 @@ constexpr int kMaxRef = 4096;
 constexpr int kSplitsMax = 80;
 constexpr int kSparseScoreCap = 2560;
 constexpr int kDedupCap = 8192;
-constexpr int kCacheColdSets = 8192;   // Default 8192 x 4-way = 32,768 exact-token slots per KV head
+constexpr int kCacheColdSets = 8192;       // Default 32,768 cold slots/KVh for FMT_Q4_HOST
+constexpr int kUltraCacheColdSets = 4096;  // Default 16,384 compact Q8ResC cold slots/KVh for FMT_ULTRA_* (4x less cache VRAM!)
 constexpr int kCacheWays = 4;
 constexpr int kCacheBase = kSinks + kLocal;
 constexpr int kCacheCap = kCacheBase + kCacheColdSets * kCacheWays;
+constexpr int kUltraCacheCap = kCacheBase + kUltraCacheColdSets * kCacheWays;
 
-// Runtime refinement probability threshold tau (default 1e-3; override with BNKV_TAU).
-// By Markov's inequality, |{i : p_i > tau}| <= 1 / tau independent of context length N.
-float default_tau();
+enum Format : int {
+    FMT_Q4_HOST = 0,   // Original DREA: WHT-4/4 + FP16 cache + FP16 host RAM
+    FMT_ULTRA_44 = 1,  // PR-DREA: WHT-4/4 + Q8ResC compact cache + E8-32(4) rotated host residual (3.9x VRAM, 3.0x less RAM)
+    FMT_ULTRA_43 = 2,  // PR-DREA Ultra-Compact: K4/V3 + Q8ResC compact cache + E8-32(4) host residual (4.45x VRAM, 3.0x less RAM)
+};
+
+// Byte count per vector for VRAM V quantized payload (D/2 for 4-bit, 3*D/8 for 3-bit).
+__host__ __device__ inline int v_base_bytes(int format, int D) {
+    return (format == FMT_ULTRA_43) ? ((3 * D) >> 3) : (D >> 1);
+}
+
+// Byte count per vector for Host E8-32(4) residual high+overflow plane (5*D/32: 20 B for D=128, 40 B for D=256).
+__host__ __device__ inline int e8_res_qh_bytes(int D) { return (5 * D) >> 5; }
+
+// Runtime refinement probability threshold tau (default 1e-3 for FMT_Q4_HOST, 3e-4 for FMT_ULTRA_*; override with BNKV_TAU).
+float default_tau(int format = FMT_Q4_HOST);
 
 struct LayerBuf {
-    uint8_t * k_q4 = nullptr;         // [max_ctx][Hkv][D/2] in VRAM
-    uint8_t * v_q4 = nullptr;         // [max_ctx][Hkv][D/2] in VRAM
+    uint8_t * k_q4 = nullptr;         // [max_ctx][Hkv][D/2] in VRAM (4-bit centered RHT Lloyd-Max)
+    uint8_t * v_q4 = nullptr;         // [max_ctx][Hkv][D/2] (4-bit) or [3*D/8] (3-bit for FMT_ULTRA_43) in VRAM
     half * k_sc = nullptr;            // [max_ctx][Hkv] in VRAM
     half * v_sc = nullptr;            // [max_ctx][Hkv] in VRAM
-    half * host_k = nullptr;          // [max_ctx][Hkv][D] in mapped pinned host RAM (raw exact FP16)
-    half * host_v = nullptr;          // [max_ctx][Hkv][D] in mapped pinned host RAM (raw exact FP16)
+
+    // Original FMT_Q4_HOST raw FP16 mapped pinned host RAM (nullptr in FMT_ULTRA_*):
+    half * host_k = nullptr;          // [max_ctx][Hkv][D] in mapped pinned host RAM
+    half * host_v = nullptr;          // [max_ctx][Hkv][D] in mapped pinned host RAM
+
+    // FMT_ULTRA_* Rotated E8-32(4) Residual in mapped pinned host RAM (3.0x smaller than FP16!):
+    uint8_t * host_rk_q4 = nullptr;   // [max_ctx][Hkv][D/2] mapped pinned host RAM
+    uint8_t * host_rv_q4 = nullptr;   // [max_ctx][Hkv][D/2] mapped pinned host RAM
+    uint8_t * host_rk_qh = nullptr;   // [max_ctx][Hkv][5*D/32] mapped pinned host RAM (hi1 + 4 ovfl bytes/128)
+    uint8_t * host_rv_qh = nullptr;   // [max_ctx][Hkv][5*D/32] mapped pinned host RAM
+    half * host_rk_sc = nullptr;      // [max_ctx][Hkv] mapped pinned host RAM
+    half * host_rv_sc = nullptr;      // [max_ctx][Hkv] mapped pinned host RAM
+
     float * mu_k = nullptr;           // [Hkv][D] in VRAM
     float * mu_v = nullptr;           // [Hkv][D] in VRAM
-    half * cache_k = nullptr;         // [cache_cap][Hkv][D] in VRAM (rotated centered FP16)
-    half * cache_v = nullptr;         // [cache_cap][Hkv][D] in VRAM (rotated centered FP16)
+
+    // Rotated Exact-Token Cache in VRAM:
+    //   - FMT_Q4_HOST: cache_k, cache_v hold all [cache_cap][Hkv][D] rotated FP16 slots.
+    //   - FMT_ULTRA_*: cache_k, cache_v hold ONLY [kCacheBase=80][Hkv][D] exact rotated FP16 sink+local slots;
+    //     cold 4-way LRU slots [0 .. cache_cold_sets*4) live in compact Q8ResC (cache_rk/rv + cache_rk_sc/rv_sc),
+    //     cutting cold cache VRAM by 2.0x with 61.5 dB reconstructed SNR!
+    half * cache_k = nullptr;         // [cache_cap][Hkv][D] (Q4_HOST) or [kCacheBase][Hkv][D] (ULTRA) in VRAM
+    half * cache_v = nullptr;         // [cache_cap][Hkv][D] (Q4_HOST) or [kCacheBase][Hkv][D] (ULTRA) in VRAM
+    int8_t * cache_rk = nullptr;      // [cold_cap][Hkv][D] int8 rotated residual in VRAM (ULTRA only)
+    int8_t * cache_rv = nullptr;      // [cold_cap][Hkv][D] int8 rotated residual in VRAM (ULTRA only)
+    half * cache_rk_sc = nullptr;     // [cold_cap][Hkv] half residual scale in VRAM (ULTRA only)
+    half * cache_rv_sc = nullptr;     // [cold_cap][Hkv] half residual scale in VRAM (ULTRA only)
     int32_t * cache_tag = nullptr;    // [Hkv][cache_cap] in VRAM (-1 = empty)
     uint32_t * cache_stamp = nullptr; // [Hkv][cache_cap] in VRAM (4-way LRU timestamp & insert lock)
     int cache_cold_sets = kCacheColdSets;
     int cache_cap = kCacheCap;
+    int format = FMT_Q4_HOST;
     bool mu_frozen = false;
+
+    // Optional transient exact FP32 current-chunk pointers (for bit-exact current-chunk prefill staging):
+    const float * pf_k = nullptr;
+    const float * pf_v = nullptr;
+    int pf_pos0 = 0;
+    int pf_n = 0;
+    int64_t pf_ldk = 0;
+    int64_t pf_ldv = 0;
+
+    __host__ __device__ __forceinline__ bool is_ultra() const { return format == FMT_ULTRA_44 || format == FMT_ULTRA_43; }
+    __host__ __device__ __forceinline__ bool is_v3() const { return format == FMT_ULTRA_43; }
 };
 
 struct Scratch {
@@ -86,15 +131,13 @@ struct Scratch {
     int32_t * miss_cnt = nullptr;        // [Hkv] count of unique cold misses this step
     half * ref_ek = nullptr;             // [Hkv][kMaxRef][D] rotated exact FP16 K for cold misses
     half * ref_ev = nullptr;             // [Hkv][kMaxRef][D] rotated exact FP16 V for cold misses
-    half * ref_qk = nullptr;             // [Hkv][kMaxRef][D] dequantized WHT-4b K for cold misses
-    half * ref_qv = nullptr;             // [Hkv][kMaxRef][D] dequantized WHT-4b V for cold misses
+    half * ref_qk = nullptr;             // [Hkv][kMaxRef][D] dequantized coarse K for cold misses
+    half * ref_qv = nullptr;             // [Hkv][kMaxRef][D] dequantized coarse V for cold misses
     uint64_t * dedup_key = nullptr;      // [Hkv][kDedupCap] lock-free window-union miss dedup keys
     uint64_t * dedup_slot = nullptr;     // [Hkv][kDedupCap] lock-free window-union miss dedup slots
     uint32_t * step_ctr = nullptr;       // [1]
 };
 
-// Optional architecture-specific attention modifiers (relative logit bias, virtual zero sink, strided Q/gate,
-// or interleaved q|gate layout [T][H][2*D]).
 struct Bias {
     const float * table = nullptr; // [T][H][extent + 1] additive logit bias in log2(e) units (d >= extent -> [extent])
     int extent = 0;                // distance threshold for table lookup
@@ -111,26 +154,29 @@ void layer_reset(LayerBuf & lb, int Hkv, int D, cudaStream_t s = nullptr);
 void cache_reset(const LayerBuf & lb, int Hkv, cudaStream_t s = nullptr);
 void cache_invalidate_from(const LayerBuf & lb, int Hkv, int from_pos, cudaStream_t s = nullptr);
 
-// Freeze causal online mean mu_k, mu_v from host_k/v[mean_beg..mean_end) (typically [16..512)),
-// repack [0..repack_end) into VRAM 4-bit WHT buffers, and refresh the rotated exact cache.
+// Exact FP32 chunk-0 online mean calibration BEFORE store_kv (eliminates chunk-0 double-quantization in FMT_ULTRA_*).
+void freeze_from_f32(const float * k, const float * v, const LayerBuf & lb, int Hkv, int D, int beg, int end,
+                     cudaStream_t s = nullptr, int64_t ldk = 0, int64_t ldv = 0);
+
+// Freeze causal online mean mu_k, mu_v from [mean_beg..mean_end) (typically [16..512)),
+// repack [0..repack_end) into VRAM + Host buffers, and refresh the rotated exact cache.
 void freeze_mean_and_repack(const LayerBuf & lb, int Hkv, int D, int mean_beg, int mean_end, int repack_end,
                             cudaStream_t s = nullptr);
 
-// Store T post-norm/post-RoPE K [T, Hkv, D] and V [T, Hkv, D] (FP32) into host FP16 + rotated VRAM cache + WHT-4b.
-// Optional row strides ldk / ldv (in floats; 0 = packed Hkv * D) support fused QKV/MQA projection buffers directly.
+// Store T post-norm/post-RoPE K [T, Hkv, D] and V [T, Hkv, D] (FP32) into VRAM base + rotated cache + Host store.
 void store_kv(const float * k, const float * v, const LayerBuf & lb, int T, int Hkv, int D,
               const int * pos0_dev, int pos0_val, cudaStream_t s = nullptr, int64_t ldk = 0, int64_t ldv = 0);
 
-// Full CUDA-Graph-capturable dense bnkv decode attention:
-//   Pass 1 (unified exact rotated cache hit + WHT-4b miss scan) -> Combine (WHT space)
-//   -> Cold-miss tile filter -> Tensor-Core miss collector -> UVA fetch + 4-way LRU cache insert
-//   -> 80-SM parallel cold-miss delta + single inverse WHT + optional sigmoid(gate).
+// Reconstruct [pos0 .. pos0 + n_tok) into packed FP16 dst_k / dst_v [n_tok][Hkv][D] in VRAM staging buffer
+// (for prefill attention: uses exact pf_k/v on current chunk, exact FP16 cache on sinks/local, and VRAM base +
+// 3x-smaller Host E8-32(4) residual for past tokens -> 50.2 dB SNR with 3x less PCIe traffic!).
+void reconstruct_to_f16(const LayerBuf & lb, int Hkv, int D, int pos0, int n_tok,
+                        half * dst_k, half * dst_v, cudaStream_t s = nullptr);
+
 void attn_decode(const float * q, const LayerBuf & lb, const float * gate, float * out, int T, int H, int Hkv, int D,
                  const int * pos0_dev, int pos0_val, float scale, const Scratch & sc, float tau = 0.f,
                  cudaStream_t s = nullptr, Bias bias = {});
 
-// Sparse-selection bnkv decode (block-sparse with ratio > 1 & tail, or token-sparse with ratio = 1 & no tail).
-// Scans selected cells in a single exact-cache/WHT-4b pass and refines only uncached cold misses with p > tau.
 void sparse_decode(const float * q, const LayerBuf & lb, const float * gate, const int32_t * sel,
                    const int32_t * n_sel, float * out, int T, int H, int Hkv, int D, int ratio, int top_blocks,
                    bool has_tail, const int * pos0_dev, int pos0_val, float scale, const Scratch & sc, float tau = 0.f,

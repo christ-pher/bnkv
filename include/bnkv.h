@@ -7,26 +7,27 @@
 
 namespace bnkv {
 
-// bnkv-ultra: Progressive Residual Dual-Regime Exact Attention (PR-DREA) & Rotated Exact-Cache WHT-4b/3b.
+// bnkv: Progressive Residual Dual-Regime Exact Attention (PR-DREA) & Compact Q8ResC + E8-32(4) Host Residual.
 // Supports GQA, MQA, NoPE, partial-RoPE, looped MoE, sparse (QSA/DSA), and dense models.
 // No training, calibration datasets, or model-weight changes required.
 // Supports D = 128 and D = 256, GQA ratios G = H / Hkv in {1, 2, 3, 4, 8, 16}, causal decode T = 1..16.
 //
 // Three host-backed DREA formats (LayerBuf::format):
-//   1. FMT_Q4_HOST (original bnkv):
+//   1. FMT_BNKV (default -- PR-DREA: higher precision, 4x smaller VRAM cache, 3.0x LESS Host RAM & PCIe!):
 //      - VRAM Base  : WHT-4/4 (D + 4 B/tok/KVh: 3.88x at D=128, 3.94x at D=256)
-//      - VRAM Cache : Rotated FP16 (sinks + local + 4-way LRU)
-//      - Host RAM   : Raw exact FP16 (4*D B/tok/KVh = 1.00x)
-//   2. FMT_ULTRA_44 (bnkv-ultra: higher precision, lower VRAM cache, 3.0x LESS Host RAM & PCIe!):
-//      - VRAM Base  : WHT-4/4 (D + 4 B/tok/KVh: 3.88x at D=128, 3.94x at D=256)
-//      - VRAM Cache : 80 exact rotated FP16 sink+local + Compact 1-scale int8 Residual 4-way LRU (Q8ResC, 61.5 dB, 2.0x smaller!)
+//      - VRAM Cache : 80 exact rotated FP16 sink+local + 16K Compact 1-scale int8 Residual 4-way LRU (Q8ResC, 61.5 dB, 4.0x smaller!)
 //      - Host RAM   : Rotated E8-32(4) Residual (21*D/16 + 4 B/tok/KVh: 2.98-3.01x LESS RAM, 50.2 dB reconstructed, 0 RHT on fetch!)
-//      - Default tau: 3e-4 (tighter cold-tail precision than original bnkv)
-//   3. FMT_ULTRA_43 (bnkv-ultra3: 4.41-4.49x VRAM + 3.0x LESS Host RAM!):
+//      - Default tau: 3e-4 (tighter cold-tail precision than original bnko)
+//   2. FMT_BNKV3 (PR-DREA Compact K4/V3: 4.41-4.49x VRAM + 3.0x LESS Host RAM!):
 //      - VRAM Base  : Asymmetric K=WHT-4b / V=WHT-3b (7*D/8 + 4 B/tok/KVh: 4.41x at D=128, 4.49x at D=256)
-//      - VRAM Cache : 80 exact rotated FP16 sink+local + Compact Q8ResC 4-way LRU (2.0x smaller!)
+//      - VRAM Cache : 80 exact rotated FP16 sink+local + 16K Compact Q8ResC 4-way LRU (4.0x smaller!)
 //      - Host RAM   : Rotated E8-32(4) Residual (2.98-3.01x LESS RAM; K=50.2 dB, V=44.7 dB!)
 //      - Default tau: 3e-4
+//   3. FMT_BNKO (original bnkv / bnko -- legacy FP16-host DREA):
+//      - VRAM Base  : WHT-4/4 (D + 4 B/tok/KVh: 3.88x at D=128, 3.94x at D=256)
+//      - VRAM Cache : Rotated FP16 (sinks + local + 32K 4-way LRU)
+//      - Host RAM   : Raw exact FP16 (4*D B/tok/KVh = 1.00x)
+//      - Default tau: 1e-3
 
 constexpr int kSinks = 16;
 constexpr int kLocal = 64;
@@ -36,29 +37,34 @@ constexpr int kMaxRef = 4096;
 constexpr int kSplitsMax = 80;
 constexpr int kSparseScoreCap = 2560;
 constexpr int kDedupCap = 8192;
-constexpr int kCacheColdSets = 8192;       // Default 32,768 cold slots/KVh for FMT_Q4_HOST
-constexpr int kUltraCacheColdSets = 4096;  // Default 16,384 compact Q8ResC cold slots/KVh for FMT_ULTRA_* (4x less cache VRAM!)
+constexpr int kCacheColdSets = 4096;       // Default 16,384 compact Q8ResC cold slots/KVh for FMT_BNKV / FMT_BNKV3 (4x less cache VRAM!)
+constexpr int kOrigCacheColdSets = 8192;   // 32,768 FP16 cold slots/KVh for legacy FMT_BNKO
+constexpr int kUltraCacheColdSets = kCacheColdSets;
 constexpr int kCacheWays = 4;
 constexpr int kCacheBase = kSinks + kLocal;
 constexpr int kCacheCap = kCacheBase + kCacheColdSets * kCacheWays;
-constexpr int kUltraCacheCap = kCacheBase + kUltraCacheColdSets * kCacheWays;
+constexpr int kOrigCacheCap = kCacheBase + kOrigCacheColdSets * kCacheWays;
+constexpr int kUltraCacheCap = kCacheCap;
 
 enum Format : int {
-    FMT_Q4_HOST = 0,   // Original DREA: WHT-4/4 + FP16 cache + FP16 host RAM
-    FMT_ULTRA_44 = 1,  // PR-DREA: WHT-4/4 + Q8ResC compact cache + E8-32(4) rotated host residual (3.9x VRAM, 3.0x less RAM)
-    FMT_ULTRA_43 = 2,  // PR-DREA Ultra-Compact: K4/V3 + Q8ResC compact cache + E8-32(4) host residual (4.45x VRAM, 3.0x less RAM)
+    FMT_BNKV = 0,      // Default PR-DREA: WHT-4/4 + 16K Q8ResC cache + E8-32(4) rotated host residual (3.9x VRAM, 3.0x less RAM)
+    FMT_BNKV3 = 1,     // PR-DREA Compact K4/V3: 4.41-4.49x VRAM + 16K Q8ResC cache + E8-32(4) host residual (3.0x less RAM)
+    FMT_BNKO = 2,      // Legacy Original DREA (bnko): WHT-4/4 + 32K FP16 cache + 1x FP16 host RAM
+    FMT_ULTRA_44 = FMT_BNKV,
+    FMT_ULTRA_43 = FMT_BNKV3,
+    FMT_Q4_HOST = FMT_BNKO,
 };
 
 // Byte count per vector for VRAM V quantized payload (D/2 for 4-bit, 3*D/8 for 3-bit).
 __host__ __device__ inline int v_base_bytes(int format, int D) {
-    return (format == FMT_ULTRA_43) ? ((3 * D) >> 3) : (D >> 1);
+    return (format == FMT_BNKV3) ? ((3 * D) >> 3) : (D >> 1);
 }
 
 // Byte count per vector for Host E8-32(4) residual high+overflow plane (5*D/32: 20 B for D=128, 40 B for D=256).
 __host__ __device__ inline int e8_res_qh_bytes(int D) { return (5 * D) >> 5; }
 
-// Runtime refinement probability threshold tau (default 1e-3 for FMT_Q4_HOST, 3e-4 for FMT_ULTRA_*; override with BNKV_TAU).
-float default_tau(int format = FMT_Q4_HOST);
+// Runtime refinement probability threshold tau (default 3e-4 for FMT_BNKV/FMT_BNKV3, 1e-3 for FMT_BNKO; override with BNKV_TAU).
+float default_tau(int format = FMT_BNKV);
 
 struct LayerBuf {
     uint8_t * k_q4 = nullptr;         // [max_ctx][Hkv][D/2] in VRAM (4-bit centered RHT Lloyd-Max)
@@ -96,7 +102,7 @@ struct LayerBuf {
     uint32_t * cache_stamp = nullptr; // [Hkv][cache_cap] in VRAM (4-way LRU timestamp & insert lock)
     int cache_cold_sets = kCacheColdSets;
     int cache_cap = kCacheCap;
-    int format = FMT_Q4_HOST;
+    int format = FMT_BNKV;
     bool mu_frozen = false;
 
     // Optional transient exact FP32 current-chunk pointers (for bit-exact current-chunk prefill staging):

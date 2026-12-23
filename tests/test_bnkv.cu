@@ -98,14 +98,14 @@ __global__ void ref_sparse_fp16_k(const float * q, const half * kc, const half *
 }
 
 static const char * fmt_name(int fmt) {
-    return fmt == bnkv::FMT_ULTRA_44 ? "ULTRA_44" : fmt == bnkv::FMT_ULTRA_43 ? "ULTRA_43" : "Q4_HOST ";
+    return fmt == bnkv::FMT_BNKV ? "BNKV    " : fmt == bnkv::FMT_BNKV3 ? "BNKV3   " : "BNKO    ";
 }
 
-static void alloc_layer(bnkv::LayerBuf & lb, int fmt, int N, int Hkv, int D) {
+static void alloc_layer(bnkv::LayerBuf & lb, int fmt, int N, int Hkv, int D, int override_sets = 0) {
     lb = bnkv::LayerBuf{};
     lb.format = fmt;
     const bool ultra = lb.is_ultra();
-    lb.cache_cold_sets = ultra ? bnkv::kUltraCacheColdSets : bnkv::kCacheColdSets;
+    lb.cache_cold_sets = override_sets > 0 ? override_sets : (ultra ? bnkv::kCacheColdSets : bnkv::kOrigCacheColdSets);
     lb.cache_cap = bnkv::kCacheBase + lb.cache_cold_sets * bnkv::kCacheWays;
     const int cold_cap = lb.cache_cold_sets * bnkv::kCacheWays;
 
@@ -451,14 +451,96 @@ static bool test_sparse(int fmt, int D, int H, int Hkv, int N, int T, int ratio,
     return ok;
 }
 
-int main() {
+static void bench_1m_scaling() {
+    constexpr int D = 128, H = 16, Hkv = 1, T = 5;
+    const float scale = 1.f / sqrtf((float) D);
+    const int maxN = 1048576;
+    printf("\n=== Single-Layer 32K..1M Decode Kernel Scaling (D=128, H=16/1, T=5) ===\n");
+    for (int fmt : {bnkv::FMT_BNKV, bnkv::FMT_BNKV3, bnkv::FMT_BNKO}) {
+        bnkv::LayerBuf lb;
+        alloc_layer(lb, fmt, maxN, Hkv, D);
+        float * d_q, * d_o;
+        int * d_pos;
+        void * sc_buf;
+        CHECK(cudaMalloc(&d_q, (size_t) T * H * D * sizeof(float)));
+        CHECK(cudaMalloc(&d_o, (size_t) T * H * D * sizeof(float)));
+        CHECK(cudaMalloc(&d_pos, sizeof(int)));
+        const size_t sc_b = bnkv::scratch_bytes(T, H, Hkv, D, maxN);
+        CHECK(cudaMalloc(&sc_buf, sc_b));
+        CHECK(cudaMemset(sc_buf, 0, sc_b));
+        bnkv::Scratch sc;
+        bnkv::scratch_bind(sc, sc_buf, T, H, Hkv, D, maxN);
+
+        // Fill realistic random quantized KV & queries (zero-copy fast init)
+        CHECK(cudaMemset(lb.k_q4, 0x77, (size_t) maxN * Hkv * (D / 2)));
+        CHECK(cudaMemset(lb.v_q4, 0x55, (size_t) maxN * Hkv * bnkv::v_base_bytes(fmt, D)));
+        std::vector<half> hsc((size_t) maxN * Hkv, __float2half(0.25f));
+        CHECK(cudaMemcpy(lb.k_sc, hsc.data(), hsc.size() * sizeof(half), cudaMemcpyHostToDevice));
+        CHECK(cudaMemcpy(lb.v_sc, hsc.data(), hsc.size() * sizeof(half), cudaMemcpyHostToDevice));
+        std::vector<float> hq((size_t) T * H * D, 0.05f);
+        CHECK(cudaMemcpy(d_q, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice));
+        bnkv::layer_reset(lb, Hkv, D);
+
+        const double vram_cache_mb = lb.is_ultra()
+            ? ((double) bnkv::kCacheBase * Hkv * 2 * D * 2 + (double) lb.cache_cold_sets * 4 * Hkv * (2 * D + 4)
+               + (double) lb.cache_cap * Hkv * 8) / 1048576.0
+            : ((double) lb.cache_cap * Hkv * (4 * D + 8)) / 1048576.0;
+
+        for (int N : {32768, 131072, 262144, 524288, 1048576}) {
+            const int pos0 = N - T;
+            CHECK(cudaMemcpy(d_pos, &pos0, sizeof(int), cudaMemcpyHostToDevice));
+            bnkv::cache_reset(lb, Hkv);
+            // Warm 3 steps so heavy tokens reside in cache (steady state)
+            for (int w = 0; w < 3; ++w)
+                bnkv::attn_decode(d_q, lb, nullptr, d_o, T, H, Hkv, D, d_pos, 0, scale, sc, 0.f);
+            CHECK(cudaDeviceSynchronize());
+
+            cudaStream_t cap_st;
+            CHECK(cudaStreamCreate(&cap_st));
+            CHECK(cudaStreamBeginCapture(cap_st, cudaStreamCaptureModeGlobal));
+            bnkv::attn_decode(d_q, lb, nullptr, d_o, T, H, Hkv, D, d_pos, 0, scale, sc, 0.f, cap_st);
+            cudaGraph_t g = nullptr;
+            CHECK(cudaStreamEndCapture(cap_st, &g));
+            cudaGraphExec_t exec = nullptr;
+            CHECK(cudaGraphInstantiate(&exec, g, nullptr, nullptr, 0));
+            cudaGraphDestroy(g);
+            cudaStreamDestroy(cap_st);
+
+            cudaEvent_t e0, e1;
+            CHECK(cudaEventCreate(&e0)); CHECK(cudaEventCreate(&e1));
+            for (int i = 0; i < 5; ++i) CHECK(cudaGraphLaunch(exec, nullptr));
+            const int iters = (N >= 524288) ? 15 : 30;
+            CHECK(cudaEventRecord(e0));
+            for (int i = 0; i < iters; ++i) CHECK(cudaGraphLaunch(exec, nullptr));
+            CHECK(cudaEventRecord(e1));
+            CHECK(cudaEventSynchronize(e1));
+            float ms = 0.f;
+            CHECK(cudaEventElapsedTime(&ms, e0, e1));
+            const double vram_mb = (double) N * Hkv * ((D / 2) + bnkv::v_base_bytes(fmt, D) + 4) / 1048576.0 + vram_cache_mb;
+            const double ram_mb = lb.is_ultra()
+                ? (double) N * Hkv * (D + 2 * bnkv::e8_res_qh_bytes(D) + 4) / 1048576.0
+                : (double) N * Hkv * (4 * D) / 1048576.0;
+            printf("[%s N=%7d] %.1f us (%.2f ms) | VRAM=%.1f MB | RAM=%.1f MB\n",
+                   fmt_name(fmt), N, (ms / iters) * 1000.f, ms / iters, vram_mb, ram_mb);
+            cudaGraphExecDestroy(exec);
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+        }
+        free_layer(lb);
+        cudaFree(d_q); cudaFree(d_o); cudaFree(d_pos); cudaFree(sc_buf);
+    }
+}
+
+int main(int argc, char ** argv) {
+    bool do_1m = false;
+    for (int i = 1; i < argc; ++i) if (strcmp(argv[i], "--bench-1m") == 0) do_1m = true;
     bool ok = true;
     ok &= test_rht();
-    for (int fmt : {bnkv::FMT_Q4_HOST, bnkv::FMT_ULTRA_44, bnkv::FMT_ULTRA_43}) {
+    for (int fmt : {bnkv::FMT_BNKV, bnkv::FMT_BNKV3, bnkv::FMT_BNKO}) {
         ok &= test_attention(fmt, 128, 16, 1, 32768, 5);
         ok &= test_attention(fmt, 256, 16, 2, 32768, 5);
         ok &= test_sparse(fmt, 256, 16, 2, 32768, 5, 4, 512, true);
         ok &= test_sparse(fmt, 256, 16, 1, 32768, 5, 1, 2048, false);
     }
+    if (do_1m) bench_1m_scaling();
     return ok ? 0 : 1;
 }

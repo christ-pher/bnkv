@@ -7,27 +7,16 @@
 
 namespace bnkv {
 
-// bnkv: Progressive Residual Dual-Regime Exact Attention (PR-DREA) & Compact Q8ResC + E8-32(4) Host Residual.
+// bnkv: Progressive Residual Dual-Regime Exact Attention (PR-DREA) — 3.9x KV VRAM & 3.0x Host RAM Compression.
 // Supports GQA, MQA, NoPE, partial-RoPE, looped MoE, sparse (QSA/DSA), and dense models.
 // No training, calibration datasets, or model-weight changes required.
 // Supports D = 128 and D = 256, GQA ratios G = H / Hkv in {1, 2, 3, 4, 8, 16}, causal decode T = 1..16.
 //
-// Three host-backed DREA formats (LayerBuf::format):
-//   1. FMT_BNKV (default -- PR-DREA: higher precision, 4x smaller VRAM cache, 3.0x LESS Host RAM & PCIe!):
-//      - VRAM Base  : WHT-4/4 (D + 4 B/tok/KVh: 3.88x at D=128, 3.94x at D=256)
-//      - VRAM Cache : 80 exact rotated FP16 sink+local + 16K Compact 1-scale int8 Residual 4-way LRU (Q8ResC, 61.5 dB, 4.0x smaller!)
-//      - Host RAM   : Rotated E8-32(4) Residual (21*D/16 + 4 B/tok/KVh: 2.98-3.01x LESS RAM, 50.2 dB reconstructed, 0 RHT on fetch!)
-//      - Default tau: 3e-4 (tighter cold-tail precision than original bnko)
-//   2. FMT_BNKV3 (PR-DREA Compact K4/V3: 4.41-4.49x VRAM + 3.0x LESS Host RAM!):
-//      - VRAM Base  : Asymmetric K=WHT-4b / V=WHT-3b (7*D/8 + 4 B/tok/KVh: 4.41x at D=128, 4.49x at D=256)
-//      - VRAM Cache : 80 exact rotated FP16 sink+local + 16K Compact Q8ResC 4-way LRU (4.0x smaller!)
-//      - Host RAM   : Rotated E8-32(4) Residual (2.98-3.01x LESS RAM; K=50.2 dB, V=44.7 dB!)
-//      - Default tau: 3e-4
-//   3. FMT_BNKO (original bnkv / bnko -- legacy FP16-host DREA):
-//      - VRAM Base  : WHT-4/4 (D + 4 B/tok/KVh: 3.88x at D=128, 3.94x at D=256)
-//      - VRAM Cache : Rotated FP16 (sinks + local + 32K 4-way LRU)
-//      - Host RAM   : Raw exact FP16 (4*D B/tok/KVh = 1.00x)
-//      - Default tau: 1e-3
+// Default PR-DREA architecture (FMT_BNKV):
+//   - Tier 1 (VRAM Base)  : WHT-4/4 (D + 4 B/tok/KVh: 3.88x at D=128, 3.94x at D=256 vs FP16)
+//   - Tier 2 (VRAM Cache) : 80 exact rotated FP16 sink+local + 16K Compact 1-scale int8 Residual 4-way LRU (Q8ResC, 61.5 dB)
+//   - Tier 3 (Host RAM)   : Rotated E8-32(4) Residual (21*D/16 + 4 B/tok/KVh: 2.98-3.01x smaller than FP16, 50.2 dB, 0 RHT on fetch)
+//   - Default tau         : 3e-4 (override via BNKV_TAU)
 
 constexpr int kSinks = 16;
 constexpr int kLocal = 64;

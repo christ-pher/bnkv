@@ -1,6 +1,6 @@
-// Standalone verification suite for bnkv-ultra (PR-DREA: FMT_Q4_HOST, FMT_ULTRA_44, FMT_ULTRA_43):
+// Standalone verification suite for bnkv (PR-DREA):
 //   1. RHT-128 & RHT-256 exact self-inverse orthogonality
-//   2. reconstruct_to_f16 (prefill reconstruction) SNR verification (~50.2 dB for ULTRA_44, ~44.7 dB for ULTRA_43 V)
+//   2. reconstruct_to_f16 (prefill reconstruction) SNR verification (~50.2 dB)
 //   3. End-to-end dense 32K accuracy + CUDA Graph latency (D=128 & D=256), cold + warm refill
 //   4. End-to-end sparse 32K accuracy (G=8 QSA & G=16 DSA), cold + warm refill
 #include "bnkv.h"
@@ -456,7 +456,7 @@ static void bench_1m_scaling() {
     const float scale = 1.f / sqrtf((float) D);
     const int maxN = 1048576;
     printf("\n=== Single-Layer 32K..1M Decode Kernel Scaling (D=128, H=16/1, T=5) ===\n");
-    for (int fmt : {bnkv::FMT_BNKV, bnkv::FMT_BNKV3, bnkv::FMT_BNKO}) {
+    for (int fmt : {bnkv::FMT_BNKV}) {
         bnkv::LayerBuf lb;
         alloc_layer(lb, fmt, maxN, Hkv, D);
         float * d_q, * d_o;
